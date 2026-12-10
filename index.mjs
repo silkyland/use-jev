@@ -248,7 +248,7 @@ server.registerTool(
     },
   },
   needsBackend(async ({ state, tool, input, description, threshold }) =>
-    ok(await gate(config.backend, { state, tool, input, description, confidenceThreshold: threshold ?? config.confidenceThreshold })),
+    ok(await gate(config.backend, { state, tool, input, description, confidenceThreshold: threshold ?? config.confidenceThreshold, maxStateTokens: config.maxStateTokens })),
   ),
 );
 
