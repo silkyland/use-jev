@@ -41,6 +41,7 @@ for (const k of [
   "JEV_API_KEY",
   "OPENROUTER_API_KEY",
   "AI_GATEWAY_API_KEY",
+  "VERCEL_AI_GATEWAY_KEY",
   "JEV_BACKEND",
   "JEV_CONFIDENCE_THRESHOLD",
   "JEV_MAX_STATE_TOKENS",
@@ -337,15 +338,19 @@ console.log("\n[3b] path resolution and the installer");
     tildifyLocal(paths.NODE_BIN),
   );
 
-  // A dry run must report a plan and touch nothing.
-  const before = readFileSync(join(homedirLocal(), ".claude.json"), "utf8");
+  // A dry run must report a plan and touch nothing. This machine may have no
+  // ~/.claude.json at all: then the check is that the dry run does not CREATE it.
+  const claudeJson = join(homedirLocal(), ".claude.json");
+  const hadClaudeJson = exists(claudeJson);
+  const before = hadClaudeJson ? readFileSync(claudeJson, "utf8") : null;
   const plan = await run(process.execPath, [cli, "install", "--dry-run"]);
   check("install --dry-run reports a plan", /install plan \(nothing written\)/.test(plan.stdout));
   check("install --dry-run lists every known agent", (plan.stdout.match(/mcp:/g) ?? []).length >= 6);
   check("install --dry-run never writes a credential", !/API_KEY"\s*:/.test(plan.stdout));
   check(
     "install --dry-run leaves configs untouched",
-    readFileSync(join(homedirLocal(), ".claude.json"), "utf8") === before,
+    hadClaudeJson ? readFileSync(claudeJson, "utf8") === before : !exists(claudeJson),
+    hadClaudeJson ? undefined : "no ~/.claude.json on this machine — verified it stays uncreated",
   );
 
   const fragment = JSON.parse((await run(process.execPath, [cli, "hook-config"])).stdout);
@@ -493,6 +498,276 @@ console.log("\n[3c] regressions — defects fixed after 0.3.1");
     "hook fails open when the provider is unreachable, instead of asking",
     deadHook.stdout.trim() === "" && /failing open/.test(deadHook.stderr),
     (deadHook.stderr ?? "").trim().split("\n")[0],
+  );
+}
+
+/* ----------------------------------- 3d. regressions — the audit-hardening round */
+
+console.log("\n[3d] regressions — audit hardening");
+{
+  const { certainty, margin, whyUnaskable } = await import("./lib/protocol.mjs");
+  const { parseArgs, parseThreshold, resolve, availableProviders } = await import("./lib/config.mjs");
+  const { expandHome, tildify } = await import("./lib/paths.mjs");
+  const { shellQuote, hookFragment } = await import("./lib/install.mjs");
+  const { gate } = await import("./lib/judge.mjs");
+  const os = await import("node:os");
+
+  /* -- lib/config.mjs -------------------------------------------------- */
+
+  // split("=", 2) truncated every value after a second "=" — base64 padding,
+  // query strings. The split must happen on the FIRST "=" only.
+  const parsed = parseArgs(["--api-key=abc==", "--base-url=https://x?a=1", "doctor"]);
+  check(
+    "--flag=value keeps everything after the first =",
+    parsed.apiKey === "abc==" && parsed.baseUrl === "https://x?a=1",
+    `apiKey=${parsed.apiKey} baseUrl=${parsed.baseUrl}`,
+  );
+  const parsedAgent = parseArgs(["install", "--agent=a,b"]);
+  check(
+    "--agent is a real flag, in both inline and separate form",
+    parsedAgent.agent === "a,b" && parsedAgent._.join() === "install" && parseArgs(["install", "--agent", "a,b"]).agent === "a,b",
+    JSON.stringify(parsedAgent),
+  );
+
+  // A config file whose top level is not an object must not crash resolve().
+  const cfgDir2 = mkdtempSync(join(tmpdir(), "use-jev-audit-"));
+  const arrayCfg = join(cfgDir2, "array.json");
+  writeFileSync(arrayCfg, "[1, 2, 3]");
+  let nonObjectOk = true;
+  try {
+    const r = resolve(["--config", arrayCfg], { ...bare, JEV_BACKEND: "mock" });
+    nonObjectOk = r.configLoaded === false;
+  } catch {
+    nonObjectOk = false;
+  }
+  check("a non-object config file is ignored, not fatal", nonObjectOk);
+
+  // The template placeholder is not a credential: auto must not pick typesafe for it.
+  const placeholderCfg = join(cfgDir2, "placeholder.json");
+  writeFileSync(placeholderCfg, JSON.stringify({ apiKey: "PUT-YOUR-TYPESAFE-KEY-HERE" }));
+  const autoWithPlaceholder = resolve(["--config", placeholderCfg], bare);
+  check(
+    "the placeholder key is not used in auto resolution",
+    autoWithPlaceholder.backend === null && /No credential/.test(autoWithPlaceholder.problem ?? ""),
+    `backend=${autoWithPlaceholder.backendName}`,
+  );
+  const providers = availableProviders(bare, placeholderCfg);
+  check(
+    "availableProviders does not count the placeholder as configured",
+    providers.find((p) => p.backend === "typesafe").configured === false,
+  );
+  // A numeric config field used to read as configured: undefined !== "" is true.
+  const numericCfg = join(cfgDir2, "numeric.json");
+  writeFileSync(numericCfg, JSON.stringify({ apiKey: 42 }));
+  let numericOk = true;
+  try {
+    numericOk = availableProviders(bare, numericCfg).find((p) => p.backend === "typesafe").configured === false;
+  } catch {
+    numericOk = false;
+  }
+  check("a non-string credential field is not counted as configured", numericOk);
+
+  // Number("") is 0: an empty threshold must never silently disable escalation.
+  check(
+    "parseThreshold treats empty/blank/out-of-range as absent, keeps valid ones",
+    parseThreshold("") === undefined &&
+      parseThreshold("   ") === undefined &&
+      parseThreshold("abc") === undefined &&
+      parseThreshold("2") === undefined &&
+      parseThreshold("0") === 0 &&
+      parseThreshold("0.99") === 0.99,
+  );
+  // Observable end to end: the hook with JEV_GATE_THRESHOLD="" must behave
+  // byte-for-byte like the hook with the variable unset.
+  const hookStdin = JSON.stringify({ tool_name: "Bash", tool_input: { command: "rm -rf build" }, cwd: "/tmp" });
+  const hookEnvBase = { ...bare, JEV_BACKEND: "mock", USE_JEV_CONFIG: NOWHERE };
+  const hookRun = (env) =>
+    new Promise((done) => {
+      const child = execFile(process.execPath, [cli, "gate", "--hook"], { env }, (error, stdout, stderr) =>
+        done({ error, stdout, stderr }),
+      );
+      child.stdin.end(hookStdin);
+    });
+  const unsetRun = await hookRun(hookEnvBase);
+  const emptyRun = await hookRun({ ...hookEnvBase, JEV_GATE_THRESHOLD: "" });
+  check(
+    'an empty JEV_GATE_THRESHOLD behaves exactly like an unset one',
+    emptyRun.stdout === unsetRun.stdout && emptyRun.stderr === unsetRun.stderr,
+    emptyRun.stdout === unsetRun.stdout ? undefined : `unset=${unsetRun.stdout.trim().slice(0, 60)} empty=${emptyRun.stdout.trim().slice(0, 60)}`,
+  );
+
+  /* -- lib/paths.mjs ---------------------------------------------------- */
+
+  const home = os.homedir();
+  check(
+    "expandHome only expands ~ and ~/...",
+    expandHome("~") === home &&
+      expandHome("~/x") === join(home, "x") &&
+      expandHome("~other/foo") === "~other/foo",
+    `~other/foo -> ${expandHome("~other/foo")}`,
+  );
+  check(
+    "tildify only collapses a real home boundary",
+    tildify(home) === "~" &&
+      tildify(join(home, "x")) === "~/x" &&
+      tildify(`${home}2/x`) === `${home}2/x`,
+    `${home}2/x -> ${tildify(`${home}2/x`)}`,
+  );
+
+  /* -- cli.mjs ---------------------------------------------------------- */
+
+  // argv.find(!startsWith("--")) read a flag's value as the command.
+  const reordered = await run(process.execPath, [cli, "--backend", "mock", "doctor"], {
+    env: { ...bare, USE_JEV_CONFIG: NOWHERE },
+  }).catch((e) => e);
+  check(
+    "use-jev --backend mock doctor runs doctor, not 'mock'",
+    /backend active\s+mock/.test(reordered.stdout ?? ""),
+    (reordered.stderr ?? "").split("\n")[0],
+  );
+
+  /* -- lib/install.mjs --------------------------------------------------- */
+
+  check(
+    "shellQuote quotes unsafe tokens and leaves safe ones alone",
+    shellQuote("/usr/bin/node") === "/usr/bin/node" &&
+      shellQuote("gate") === "gate" &&
+      shellQuote("--hook") === "--hook" &&
+      shellQuote("a b") === "'a b'" &&
+      shellQuote("don't") === "'don'\\''t'",
+  );
+  const frag = hookFragment().hooks.PreToolUse[0].hooks[0].command;
+  check(
+    "hookFragment still satisfies the hook contract on normal paths",
+    frag.startsWith("/") && /gate --hook$/.test(frag),
+    frag,
+  );
+
+  // TOML detection and the JSON-object guards need a writable sandbox home.
+  // Everything below runs a REAL install inside a temp HOME, so nothing here
+  // touches the machine's actual agent configs.
+  const sandboxHome = mkdtempSync(join(tmpdir(), "use-jev-home-"));
+  const sandboxEnv = { ...bare, HOME: sandboxHome, USE_JEV_CONFIG: join(sandboxHome, "cfg.json") };
+  writeFileSync(join(sandboxHome, "cfg.json"), JSON.stringify({ backend: "mock" }));
+
+  const codexDir = join(sandboxHome, ".codex");
+  const { mkdirSync: mkdir, writeFileSync: writeFile } = await import("node:fs");
+  mkdir(codexDir, { recursive: true });
+
+  // A commented-out table header is not an installed server.
+  writeFile(join(codexDir, "config.toml"), "# [mcp_servers.use-jev]\n# command = \"node\"\n");
+  const commentPlan = await run(process.execPath, [cli, "install", "--dry-run"], { env: sandboxEnv });
+  const codexCommentLine = (commentPlan.stdout.split("\n").find((l) => l.includes("Codex")) ?? "");
+  check(
+    "a commented TOML header does not count as installed",
+    /would-add|run `install`/.test(codexCommentLine),
+    codexCommentLine.trim(),
+  );
+
+  // Neither does a longer table whose name only starts with ours.
+  writeFile(join(codexDir, "config.toml"), "[mcp_servers.use-jev-2]\ncommand = \"node\"\n");
+  const prefixPlan = await run(process.execPath, [cli, "install", "--dry-run"], { env: sandboxEnv });
+  const codexPrefixLine = (prefixPlan.stdout.split("\n").find((l) => l.includes("Codex")) ?? "");
+  check(
+    "a [mcp_servers.use-jev-2] prefix does not count as installed",
+    /would-add|run `install`/.test(codexPrefixLine),
+    codexPrefixLine.trim(),
+  );
+
+  // And a real header is detected as current after a real install.
+  writeFile(join(codexDir, "config.toml"), "");
+  const realInstall = await run(process.execPath, [cli, "install", "--agent", "codex"], { env: sandboxEnv });
+  const afterToml = readFileSync(join(codexDir, "config.toml"), "utf8");
+  check(
+    "a real install writes the TOML table",
+    /^\[mcp_servers\.use-jev\]$/m.test(afterToml),
+    (realInstall.stderr ?? "").split("\n")[0] || undefined,
+  );
+  const secondPlan = await run(process.execPath, [cli, "install", "--dry-run"], { env: sandboxEnv });
+  const codexLine2 = (secondPlan.stdout.split("\n").find((l) => l.includes("Codex")) ?? "");
+  check("an installed TOML table is detected as current", /wired|already current/.test(codexLine2) || /✓/.test(codexLine2), codexLine2.trim());
+
+  // Backup names carry the agent id, so two agents sharing mcp.json never collide.
+  const { readdirSync: readDir } = await import("node:fs");
+  const backupsDir = join(sandboxHome, ".use-jev", "backups");
+  const backups = exists(backupsDir) ? readDir(backupsDir) : [];
+  check(
+    "backup file names carry the agent id",
+    backups.length > 0 && backups.every((b) => /\.codex\./.test(b)),
+    backups.join(", ") || "no backup written",
+  );
+
+  // A JSON config whose top level is not an object must be skipped, never clobbered.
+  writeFile(join(sandboxHome, ".claude.json"), "[1, 2, 3]");
+  const arrayAgentPlan = await run(process.execPath, [cli, "install", "--agent", "claude-code"], { env: sandboxEnv });
+  check(
+    "an array-typed agent config is skipped, not overwritten",
+    readFileSync(join(sandboxHome, ".claude.json"), "utf8") === "[1, 2, 3]" &&
+      /skipped/.test(arrayAgentPlan.stdout),
+    readFileSync(join(sandboxHome, ".claude.json"), "utf8").slice(0, 30),
+  );
+
+  // A valid object whose mcpServers key is not an object is skipped the same way.
+  writeFile(join(sandboxHome, ".claude.json"), JSON.stringify({ mcpServers: [] }));
+  await run(process.execPath, [cli, "install", "--agent", "claude-code"], { env: sandboxEnv });
+  check(
+    "a non-object mcpServers value is skipped, not merged into",
+    readFileSync(join(sandboxHome, ".claude.json"), "utf8") === JSON.stringify({ mcpServers: [] }),
+  );
+
+  /* -- lib/protocol.mjs / lib/judge.mjs (shared audit surface) ------------- */
+
+  check(
+    "certainty is 0 at a coin flip, 1 at the extremes, finite for NaN",
+    certainty(0.5) === 0 && certainty(1) === 1 && certainty(0) === 1 && certainty(NaN) === 0,
+  );
+  check(
+    "margin measures the winner's lead and clamps to [0, 1]",
+    margin({ a: 0.9, b: 0.1 }) === 0.8 &&
+      margin({}) === 0 &&
+      margin({ a: 0.5, b: 0.5 }) === 0 &&
+      margin({ a: 0.3 }) === 0.3 &&
+      margin({ a: 5 }) === 1 &&
+      margin({ a: NaN, b: 0.4 }) === 0.4,
+    `margin({a:0.9,b:0.1})=${margin({ a: 0.9, b: 0.1 })}`,
+  );
+  check(
+    "whyUnaskable rejects the structurally broken, accepts the expressible",
+    whyUnaskable({ type: "noul", instructions: "ok?" }) === null &&
+      whyUnaskable({ type: "choice", instructions: "pick", criteria: { a: null, b: null } }) === null &&
+      typeof whyUnaskable({ type: "nope", instructions: "x" }) === "string" &&
+      typeof whyUnaskable({ type: "noul", instructions: "" }) === "string" &&
+      typeof whyUnaskable({ type: "choice", instructions: "x", criteria: { only: null } }) === "string" &&
+      typeof whyUnaskable({ type: "noul", instructions: "x", criteria: { maybe: "?" } }) === "string" &&
+      typeof whyUnaskable({ type: "noul", instructions: "x", criteria: 42 }) === "string" &&
+      typeof whyUnaskable({ type: "noul", instructions: "x", criteria: [] }) === "string",
+  );
+
+  // A gate answer that is neither allow nor deny must never leak out as a
+  // decision value: it degrades to ask with reason malformed.
+  const weird = {
+    name: "weird",
+    defaultModel: "weird",
+    async judge() {
+      return {
+        answers: [{ answer: "maybe", distribution: { allow: 0.9, deny: 0.1 }, confidence: 0.99 }],
+        model: "weird",
+        latencyMs: 0,
+        usage: {},
+      };
+    },
+  };
+  const weirdGate = await gate(weird, { state: "cwd: /tmp", tool: "Bash", input: "ls" });
+  check(
+    "a gate answer outside allow/deny degrades to ask, never leaks",
+    weirdGate.decision === "ask" && weirdGate.decision !== "maybe" && weirdGate.reason === "malformed",
+    `decision=${weirdGate.decision} reason=${weirdGate.reason}`,
+  );
+  const cappedGate = await gate(weird, { state: "x".repeat(500), tool: "Bash", input: "ls", maxStateTokens: 10 });
+  check(
+    "gate forwards maxStateTokens and escalates oversized states",
+    cappedGate.decision === "ask" && cappedGate.reason === "oversized",
+    `decision=${cappedGate.decision} reason=${cappedGate.reason}`,
   );
 }
 

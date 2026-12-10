@@ -17,15 +17,17 @@
 
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { availableProviders, resolve } from "./lib/config.mjs";
+import { availableProviders, parseThreshold, resolve } from "./lib/config.mjs";
 import { gate, judge } from "./lib/judge.mjs";
 import { ESTIMATED_CONFIDENCE_THRESHOLD, NO_JUDGMENT_REASONS, REPORTED_CONFIDENCE_THRESHOLD } from "./lib/protocol.mjs";
 import { AGENTS, detectedSkillDirs, hookFragment, install } from "./lib/install.mjs";
 import { NAME, PACKAGE_ROOT, SERVER_ENTRY, VERSION, launchCommand, tildify } from "./lib/paths.mjs";
 
 const argv = process.argv.slice(2);
-const command = argv.find((a) => !a.startsWith("--")) ?? "doctor";
 const config = resolve(argv, process.env);
+// The command is the first positional token parseArgs kept, never a flag's
+// value: `use-jev --backend mock doctor` must read "doctor", not "mock".
+const command = config.args._[0] ?? "doctor";
 const out = (v) => process.stdout.write(`${JSON.stringify(v, null, 2)}\n`);
 
 const readStdin = async () => {
@@ -112,8 +114,18 @@ async function judgeFile() {
     process.exit(2);
   }
 
-  const questions = JSON.parse(readFileSync(questionsPath, "utf8"));
-  const raw = config.args.stateFile ? readFileSync(config.args.stateFile, "utf8") : await readStdin();
+  let questions, raw;
+  try {
+    questions = JSON.parse(readFileSync(questionsPath, "utf8"));
+    raw = config.args.stateFile ? readFileSync(config.args.stateFile, "utf8") : await readStdin();
+  } catch (err) {
+    process.stderr.write(`use-jev judge: cannot read input — ${err.message}\n`);
+    process.exit(2);
+  }
+  if (!questions || typeof questions !== "object" || Array.isArray(questions)) {
+    process.stderr.write(`use-jev judge: ${questionsPath} is not a JSON object of questions.\n`);
+    process.exit(2);
+  }
   if (!raw.trim()) {
     process.stderr.write("use-jev judge: no state — pass --state-file or pipe it on stdin.\n");
     process.exit(2);
@@ -178,12 +190,23 @@ async function hookGate() {
       .filter(Boolean)
       .join("\n");
 
-    const threshold = Number(process.env.JEV_GATE_THRESHOLD);
+    // Number("") is 0, so an empty JEV_GATE_THRESHOLD used to read as
+    // "threshold 0" and silently switch escalation off. parseThreshold treats
+    // empty and out-of-range values as absent and falls back instead.
+    const envThreshold = parseThreshold(process.env.JEV_GATE_THRESHOLD);
+    if (
+      process.env.JEV_GATE_THRESHOLD != null &&
+      process.env.JEV_GATE_THRESHOLD.trim() !== "" &&
+      envThreshold === undefined
+    ) {
+      process.stderr.write(`use-jev gate: ignoring out-of-range JEV_GATE_THRESHOLD=${JSON.stringify(process.env.JEV_GATE_THRESHOLD)}\n`);
+    }
     const result = await gate(config.backend, {
       state,
       tool,
       input: typeof input === "string" ? input : JSON.stringify(input),
-      confidenceThreshold: Number.isFinite(threshold) ? threshold : config.confidenceThreshold,
+      confidenceThreshold: envThreshold ?? config.confidenceThreshold,
+      maxStateTokens: config.maxStateTokens,
     });
 
     if (result.decision === "allow") return; // stay silent; never loosen
@@ -254,8 +277,19 @@ function report({ results, shared, dryRun, remove }) {
 }
 
 const onlyFlag = () => {
-  const i = argv.indexOf("--agent");
-  return i === -1 ? null : argv[i + 1]?.split(",");
+  // parseArgs already handles both `--agent a,b` and `--agent=a,b`.
+  const raw = config.args.agent;
+  if (raw === undefined) return null;
+  if (raw.trim() === "" || raw.startsWith("-")) {
+    process.stderr.write(`${NAME}: --agent needs a comma-separated list, got ${JSON.stringify(raw)}\n`);
+    process.exit(2);
+  }
+  const ids = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (ids.length === 0) {
+    process.stderr.write(`${NAME}: --agent needs a comma-separated list, got ${JSON.stringify(raw)}\n`);
+    process.exit(2);
+  }
+  return ids;
 };
 
 async function installCmd() {
@@ -287,7 +321,12 @@ async function hookConfig() {
 /* --------------------------------------------------------------------- serve */
 
 function serve() {
-  const child = spawn(process.execPath, [SERVER_ENTRY, ...argv.filter((a) => a !== "serve")], {
+  // Drop only the positional "serve" that named this command — a later token
+  // with the same text may be a flag value and must survive.
+  const rest = [...argv];
+  const at = rest.indexOf("serve");
+  if (at !== -1) rest.splice(at, 1);
+  const child = spawn(process.execPath, [SERVER_ENTRY, ...rest], {
     stdio: "inherit",
   });
   child.on("exit", (code) => process.exit(code ?? 0));
